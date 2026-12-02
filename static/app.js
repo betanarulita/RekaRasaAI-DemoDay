@@ -696,6 +696,27 @@ function writerOutputBlocks(content){
  for(const line of normalized.split(/\r?\n/)){const match=line.match(/^\s*(?:[>#*\-]\s*)*(HEADLINE|BODY|CTA|CAPTION|VISUAL(?: DIRECTION)?)\s*\**\s*:\s*\**\s*(.*)$/i);if(match){active=match[1].toLowerCase().replace(' direction','');if(active in blocks)return null;blocks[active]=match[2].trim()}else if(active&&line.trim())blocks[active]+='\n'+line.trim()}
  return blocks;
 }
+function claimHighlightRanges(version,content){
+ const length=String(content||'').length,findings=version?.review?.findings||[];
+ const ranges=findings.filter(finding=>['Fail','Needs Evidence'].includes(finding.result)&&finding.document_id===version?.id)
+  .map(finding=>({start:finding.span_start,end:finding.span_end}))
+  .filter(range=>Number.isInteger(range.start)&&Number.isInteger(range.end)&&range.start>=0&&range.start<range.end&&range.end<=length)
+  .sort((a,b)=>a.start-b.start||a.end-b.end);
+ const merged=[];
+ for(const range of ranges){const previous=merged[merged.length-1];if(previous&&range.start<previous.end)previous.end=Math.max(previous.end,range.end);else merged.push({...range})}
+ return merged;
+}
+function renderClaimText(container,text,version,sourceOffset=0){
+ const content=String(text||'');
+ if(!Number.isInteger(sourceOffset)||sourceOffset<0){container.textContent=content;return}
+ const sourceEnd=sourceOffset+content.length;
+ const ranges=claimHighlightRanges(version,version?.content||'').filter(range=>range.end>sourceOffset&&range.start<sourceEnd)
+  .map(range=>({start:Math.max(0,range.start-sourceOffset),end:Math.min(content.length,range.end-sourceOffset)}));
+ if(!ranges.length){container.textContent=content;return}
+ container.replaceChildren();let cursor=0;
+ for(const range of ranges){if(range.start>cursor)container.append(document.createTextNode(content.slice(cursor,range.start)));const mark=document.createElement('mark');mark.className='claim-highlight';mark.textContent=content.slice(range.start,range.end);container.append(mark);cursor=range.end}
+ if(cursor<content.length)container.append(document.createTextNode(content.slice(cursor)));
+}
 function simplifyWorkbench(task,current=task.versions?.at(-1)){
  const humanLimitReached=task.remediation_count>=3&&['escalated','needs_revision'].includes(task.status);
  const latest=task.versions?.at(-1),editorCanDecide=!!current&&current.id===latest?.id&&!['reviewing','human_approved','archived'].includes(task.status);
@@ -733,7 +754,7 @@ function simplifyWorkbench(task,current=task.versions?.at(-1)){
  display.replaceChildren();display.className='ready-output';
  const note=document.createElement('p');note.className='ready-output-status';note.textContent=historical?'Earlier version, read only. Return to the latest version to edit or approve.':approved?'Copy approved. Copy the text you need below.':['needs_revision','escalated'].includes(task.status)?'This draft is blocked. Use the findings and next actions below to revise it.':current.review?.verdict==='Pass'?'Read the draft. Approve this version before copying.':'This draft still needs a review. Run the review before approval.';display.append(note);
  for(const output of outputs){const card=document.createElement('section');card.className='ready-copy-card';const header=document.createElement('header');const title=document.createElement('h2');title.textContent=output.label;const button=document.createElement('button');button.type='button';button.className='button '+(outputs.indexOf(output)===0?'primary':'secondary');button.textContent=output.action;button.disabled=!approved;if(!approved)button.title=historical?'Only the approved latest version can be copied.':'Human approval is required.';
-  button.onclick=async()=>{setBusy(button,true,'Checking approval...');try{const fresh=await api('/api/projects');const saved=fresh.projects.flatMap(project=>project.tasks).find(item=>item.id===task.id);const latest=saved?.versions?.at(-1);if(saved?.status!=='human_approved'||!latest?.human_approved||latest.id!==current.id||latest.content!==current.content)throw new Error('This version is no longer the approved latest content. Reload the task.');await copyApproved(output.text,'Content copied.')}catch(error){toast(error.message,true)}finally{setBusy(button,false)}};header.append(title,button);const text=document.createElement('div');text.className='ready-copy-text';text.textContent=output.text;card.append(header,text);display.append(card)
+  button.onclick=async()=>{setBusy(button,true,'Checking approval...');try{const fresh=await api('/api/projects');const saved=fresh.projects.flatMap(project=>project.tasks).find(item=>item.id===task.id);const latest=saved?.versions?.at(-1);if(saved?.status!=='human_approved'||!latest?.human_approved||latest.id!==current.id||latest.content!==current.content)throw new Error('This version is no longer the approved latest content. Reload the task.');await copyApproved(output.text,'Content copied.')}catch(error){toast(error.message,true)}finally{setBusy(button,false)}};header.append(title,button);const text=document.createElement('div');text.className='ready-copy-text';const sourceOffset=String(current.content||'').indexOf(output.text);renderClaimText(text,output.text,current,sourceOffset);card.append(header,text);display.append(card)
  }
  if(current.review?.verdict==='Pass')document.querySelector('.draft-bottom>span:first-child')?.remove();
  document.querySelector('.workbench-grid')?.classList.add('output-first');
