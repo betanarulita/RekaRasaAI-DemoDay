@@ -19,14 +19,24 @@ services:
         sync: false
       - key: MODEL
         value: openai/gpt-oss-20b
+      - key: VISUAL_REVIEW_MODEL
+        value: qwen/qwen3.8-27b
       - key: IMAGE_PROVIDER
-        value: pollinations
-      - key: OPENAI_API_KEY
+        value: comfyui
+      - key: IMAGE_PROVIDER_FALLBACK
+        value: cloudflare
+      - key: COMFYUI_URL
         sync: false
-      - key: IMAGE_MODEL
-        value: flux
-      - key: POLLINATIONS_TIMEOUT
-        value: "120"
+      - key: COMFYUI_CHECKPOINT
+        sync: false
+      - key: COMFYUI_TIMEOUT
+        value: "300"
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_WORKERS_FREE_CONFIRMED
+        sync: false
       - key: IMAGE_STORAGE_PATH
         value: /var/data/generated-images
       - key: LOG_LEVEL

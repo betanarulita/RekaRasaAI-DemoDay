@@ -238,9 +238,8 @@ def template_campaign_brief_xlsx() -> bytes:
     rows = [f'<row r="1">{header_cells}</row>'] + [f'<row r="{number}"></row>' for number in range(2, MAX_REQUESTS + 2)]
     widths = "".join(f'<col min="{index}" max="{index}" width="24" customWidth="1"/>' for index in range(1, len(COLUMNS) + 1))
     prompt = (
-        "Each content_request row creates a plan (max 3); other rows are references. "
-        "folder_name routes to a project folder; empty values go to Inbox and new folder names are created automatically. "
-        "deadline uses YYYY-MM-DD and means production deadline, not promotion date. Indonesian headers are supported."
+        "Rows with content_request create one separate request (max 3). Rows without content_request are supporting product/project references. "
+        "Indonesian header names work. folder_name: folder or Inbox. deadline: YYYY-MM-DD."
     )
     validation = (
         '<dataValidations count="1"><dataValidation type="textLength" operator="lessThanOrEqual" '

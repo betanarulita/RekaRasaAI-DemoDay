@@ -1193,6 +1193,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(finding["result"], "Fail")
         self.assertIn("not legal advice", db.execute("SELECT text FROM rule_registry WHERE id='DEMO-CLAIM-001'").fetchone()[0])
         self.assertEqual(review["verdict"], "Fail")
+        db.close()
 
     def test_the_handbook_obat_maag_case_is_caught_by_code(self):
         # Handbook example test 2: the brief asks to call the product "obat
@@ -3140,13 +3141,15 @@ class WorkflowTests(unittest.TestCase):
                 return reviewer_v2_output(), {"input_tokens": 3, "output_tokens": 4}
             raise AssertionError(f"Unexpected agent role: {role}")
 
+        extra_direction = "Keep the factual sentence, but make the final invitation shorter."
         with patch.object(app, "llm_json", side_effect=provider):
-            status, _, revised = self.request("/api/revise", "POST", {"task_id": task_id}, cookie, csrf)
+            status, _, revised = self.request("/api/revise", "POST", {"task_id": task_id, "note": extra_direction}, cookie, csrf)
         self.assertEqual(status, 201, revised)
         self.assertEqual(roles, ["Writer", "Reviewer"])
-        self.assertEqual(writer_payloads[0]["human_revision_request"], note)
+        self.assertIn(note, writer_payloads[0]["human_revision_request"])
+        self.assertIn(extra_direction, writer_payloads[0]["human_revision_request"])
         self.assertIn("requestor's instruction for this revision", writer_prompts[0])
-        self.assertEqual(reviewer_payloads[0]["human_revision_request"], note)
+        self.assertIn(extra_direction, reviewer_payloads[0]["human_revision_request"])
         self.assertIn("check whether the latest draft follows that request", app.REVIEWER_INSTRUCTIONS)
         current = revised["task"]["versions"][-1]
         self.assertEqual(current["content"], revised_copy)
@@ -3162,6 +3165,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM approvals WHERE version_id=?", (current["id"],)).fetchone()[0], 0)
         request_event = db.execute("SELECT details FROM audit_events WHERE task_id=? AND event='human.revision_requested'", (task_id,)).fetchone()
         self.assertEqual(json.loads(request_event["details"])["note"], note)
+        direction_event = db.execute("SELECT details FROM audit_events WHERE task_id=? AND event='human.revision_direction_added'", (task_id,)).fetchone()
+        self.assertEqual(json.loads(direction_event["details"])["note"], extra_direction)
         self.assertEqual(db.execute("SELECT count(*) FROM review_runs WHERE task_id=?", (task_id,)).fetchone()[0], 2)
         db.close()
 
@@ -3490,10 +3495,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(edited["task"]["status"], "needs_revision")
 
     def test_readiness_tracks_provider_configuration(self):
-        status, _, body = self.request("/api/ready")
-        self.assertEqual(body["ready"], app.provider_configured())
-        self.assertEqual(status, 200 if body["ready"] else 503)
-        self.assertIn("database", body)
+        with patch.object(app, "PROVIDER_STATUS", "configured_unverified"):
+            status, _, body = self.request("/api/ready")
+            self.assertEqual((status, body["ready"]), (503, False))
+        with patch.object(app, "PROVIDER_STATUS", "verified"):
+            status, _, body = self.request("/api/ready")
+            self.assertEqual(body["ready"], app.provider_configured())
+            self.assertEqual(status, 200 if body["ready"] else 503)
+            self.assertIn("database", body)
+        with patch.object(app, "PROVIDER_STATUS", "invalid_credentials"):
+            status, _, body = self.request("/api/ready")
+            self.assertEqual((status, body["ready"]), (503, False))
 
     def test_health_does_not_depend_on_the_provider(self):
         status, _, body = self.request("/api/health")
@@ -4151,6 +4163,389 @@ class WorkflowTests(unittest.TestCase):
         status = db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
         db.close()
         self.assertEqual((review["verdict"], saved, status), ("Fail", "Fail", "needs_revision"))
+
+
+class AgencyAccessTests(unittest.TestCase):
+    """Agency membership and project grants are checked at the backend."""
+
+    def setUp(self):
+        app.DB_PATH = Path(TEMP.name) / (self.id().replace(".", "_") + ".sqlite3")
+        if app.DB_PATH.exists():
+            app.DB_PATH.unlink()
+        app.init_db()
+        app.RATE_HITS.clear()
+
+    def request(self, path, method="GET", body=None, auth=None):
+        raw = json.dumps(body or {}).encode()
+        route, _, query = path.partition("?")
+        env = {"REQUEST_METHOD": method, "PATH_INFO": route, "QUERY_STRING": query,
+               "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw), "HTTP_HOST": "localhost"}
+        if auth:
+            env["HTTP_COOKIE"] = auth[0]
+            env["HTTP_X_CSRF_TOKEN"] = auth[1]
+        captured = {}
+        result = app.application(env, lambda status, headers: captured.update(status=status, headers=dict(headers)))
+        try:
+            data = json.loads(b"".join(result))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            data = b"".join(result)
+        return int(captured["status"].split()[0]), data
+
+    def test_invitation_link_uses_safe_ngrok_host_and_rejects_unknown_hosts(self):
+        with patch.object(app, "APP_BASE_URL", ""):
+            self.assertEqual(app.invitation_base_url({"HTTP_HOST": "kerosene-stabilize.ngrok-free.dev", "HTTP_X_FORWARDED_PROTO": "https"}), "https://kerosene-stabilize.ngrok-free.dev")
+            with self.assertRaises(app.APIError) as error:
+                app.invitation_base_url({"HTTP_HOST": "attacker.example"})
+            self.assertEqual(error.exception.code, "app_base_url_required")
+
+    def add_user(self, email):
+        user_id = app.uid()
+        db = app.connect()
+        db.execute("INSERT INTO users VALUES(?,?,?,?)", (user_id, email, app.password_hash("testpass1"), app.now()))
+        solo_id = app.uid()
+        db.execute("INSERT INTO workspaces(id,name,kind,created_by,created_at) VALUES(?,?,'solo',?,?)", (solo_id, "Personal workspace", user_id, app.now()))
+        db.execute("INSERT INTO workspace_members(workspace_id,user_id,roles,can_approve,status,joined_at) VALUES(?,?,?,1,'active',?)", (solo_id, user_id, json.dumps(["Owner"]), app.now()))
+        db.commit()
+        db.close()
+        raw, csrf, _ = app.issue_session(user_id)
+        return user_id, ("rr_session=" + raw, csrf)
+
+    def test_invite_accept_assign_and_revoke_project_access(self):
+        owner_id, owner_auth = self.add_user("agency-owner@example.test")
+        writer_id, writer_auth = self.add_user("writer@example.test")
+        other_owner, _ = self.add_user("other-owner@example.test")
+
+        status, response = self.request("/api/workspaces", "POST", {"name": "Pilot Agency"}, owner_auth)
+        self.assertEqual(status, 201)
+        workspace_id = response["workspace"]["id"]
+        status, project = self.request("/api/projects", "POST", {"name": "Coffee launch", "workspace_id": workspace_id}, owner_auth)
+        self.assertEqual(status, 201)
+        project_id = project["id"]
+
+        db = app.connect()
+        self.assertFalse(app.project_access(db, writer_id, project_id, "read"))
+        db.close()
+        with patch.object(app, "send_email", return_value=True) as mail:
+            status, invite = self.request("/api/workspaces/invitations", "POST", {
+                "workspace_id": workspace_id, "email": "writer@example.test", "roles": ["Writer"],
+                "can_approve": False, "project_ids": [project_id],
+            }, owner_auth)
+        self.assertEqual(status, 201)
+        self.assertEqual(invite["invitation"]["email"], "writer@example.test")
+        token_match = re.search(r"workspace_invite=([A-Za-z0-9_-]+)", mail.call_args.args[2])
+        self.assertIsNotNone(token_match)
+        status, accepted = self.request("/api/workspaces/invitations/accept", "POST", {"token": token_match.group(1)}, writer_auth)
+        self.assertEqual(status, 200)
+        db = app.connect()
+        self.assertTrue(app.project_access(db, writer_id, project_id, "write"))
+        self.assertFalse(app.project_access(db, writer_id, project_id, "review"))
+        self.assertFalse(app.project_access(db, writer_id, project_id, "approve"))
+        self.assertFalse(app.project_access(db, other_owner, project_id, "read"))
+        events = db.execute("SELECT actor_user_id,event FROM workspace_audit_events WHERE workspace_id=? ORDER BY created_at", (workspace_id,)).fetchall()
+        self.assertEqual([row["event"] for row in events], ["workspace.created", "project.created", "workspace.invitation_created", "workspace.invitation_accepted"])
+        self.assertEqual(events[-1]["actor_user_id"], writer_id)
+        db.close()
+
+    def test_creative_workspace_chat_and_task_assignment_follow_project_access(self):
+        owner_id, owner_auth = self.add_user("creative-owner@example.test")
+        writer_id, writer_auth = self.add_user("creative-writer@example.test")
+        outsider_id, outsider_auth = self.add_user("creative-outsider@example.test")
+        _, agency = self.request("/api/workspaces", "POST", {"name": "Creative pilot"}, owner_auth)
+        workspace_id = agency["workspace"]["id"]
+        _, project = self.request("/api/projects", "POST", {"name": "Shared campaign", "workspace_id": workspace_id}, owner_auth)
+        project_id = project["id"]
+
+        db = app.connect()
+        db.execute("INSERT INTO workspace_members(workspace_id,user_id,roles,can_approve,status,joined_at) VALUES(?,?,?,0,'active',?)",
+                   (workspace_id, writer_id, json.dumps(["Writer", "Designer"]), app.now()))
+        db.execute("INSERT INTO project_access(project_id,user_id,granted_by,granted_at) VALUES(?,?,?,?)",
+                   (project_id, writer_id, owner_id, app.now()))
+        conversation_id, brief_id, plan_id, task_id = (app.uid() for _ in range(4))
+        timestamp = app.now()
+        db.execute("INSERT INTO conversations VALUES(?,?,?,?,?)", (conversation_id, owner_id, project_id, "Shared campaign", timestamp))
+        db.execute("INSERT INTO briefs VALUES(?,?,?,?,?,?,?)", (brief_id, conversation_id, "Make an Instagram post", "Adults", "Warm", "{}", timestamp))
+        db.execute("INSERT INTO plans VALUES(?,?,?,?,?)", (plan_id, brief_id, json.dumps({"tasks": []}), "confirmed", timestamp))
+        db.execute("INSERT INTO tasks(id,plan_id,project_id,format,deadline,publish_at,status,remediation_count,created_at,title,platform,angle,goal) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (task_id, plan_id, project_id, "Caption", None, None, "planned", 0, timestamp, "Campaign caption", "Instagram", "Warm", "Introduce campaign"))
+        db.commit()
+        self.assertTrue(app.project_access(db, writer_id, project_id, "write"))
+        self.assertTrue(app.project_access(db, writer_id, project_id, "read"))
+        db.close()
+
+        status, sent = self.request("/api/project-chat", "POST", {"project_id": project_id, "body": "Please review the launch date."}, writer_auth)
+        self.assertEqual(status, 201, sent)
+        self.assertEqual(self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)[1]["messages"][0]["body"], "Please review the launch date.")
+        self.assertEqual(self.request("/api/project-collaboration?project_id=" + project_id, auth=outsider_auth)[0], 404)
+        plan = planner_result(planner_task("Social media post", title="Launch caption", platform="Instagram"))
+        with patch.object(app, "llm_json", return_value=(plan, {"input_tokens": 4, "output_tokens": 6})):
+            status, proposed = self.request("/api/plan", "POST", {
+                "project_id": project_id, "brief": "Introduce our launch on Instagram.",
+                "creative_workspace": True, "auto_confirm": False,
+            }, writer_auth)
+        self.assertEqual(status, 201, proposed)
+        messages = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)[1]["messages"]
+        self.assertEqual(messages[-1]["kind"], "agent")
+        self.assertEqual(messages[-1]["reference_id"], proposed["plan_id"])
+        status, linked_message = self.request("/api/project-chat", "POST", {
+            "project_id": project_id, "reference_id": proposed["plan_id"], "body": "Writer context for this brief.",
+        }, writer_auth)
+        self.assertEqual(status, 201, linked_message)
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(collaboration["messages"][-1]["reference_id"], proposed["plan_id"])
+        self.assertTrue(any(item["plan_id"] == proposed["plan_id"] for item in collaboration["briefs"]))
+        self.assertEqual(self.request("/api/project-chat", "POST", {
+            "project_id": project_id, "reference_id": "missing-plan", "body": "Must not link across projects.",
+        }, writer_auth)[0], 404)
+
+        status, assigned = self.request("/api/task-assignments", "POST", {
+            "task_id": task_id, "lead_user_id": writer_id, "collaborator_user_ids": [owner_id],
+        }, owner_auth)
+        self.assertEqual(status, 200, assigned)
+        self.assertEqual({item["user_id"] for item in assigned["assignments"]}, {owner_id, writer_id})
+        self.assertTrue(next(item for item in assigned["assignments"] if item["user_id"] == writer_id)["is_lead"])
+        self.assertEqual(self.request("/api/task-assignments", "POST", {
+            "task_id": task_id, "lead_user_id": writer_id, "collaborator_user_ids": [],
+        }, writer_auth)[0], 404)
+        db = app.connect()
+        task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        self.assertEqual([item["user_id"] for item in app.serialize_task(db, task)["assignees"]], [writer_id, owner_id])
+        db.close()
+
+    def test_project_chat_generates_persisted_deliverable_and_deduplicates(self):
+        owner_id, owner_auth = self.add_user("chat-generation@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat generation"}, owner_auth)
+        project_id = project["id"]
+        roles = []
+
+        def provider(role, _system, payload, _schema):
+            roles.append(role)
+            if role == "Writer":
+                request = payload["this_task"]["user_request"]
+                self.assertIn("Instagram caption", request)
+                return {"drafts": [{"task_id": payload["this_task"]["id"], "content": SAFE_DRAFT, "source_ids": []}]}, {"input_tokens": 4, "output_tokens": 6}
+            if role == "Reviewer":
+                return reviewer_v2_output(), {"input_tokens": 3, "output_tokens": 5}
+            raise AssertionError(f"Unexpected agent role: {role}")
+
+        request = {"project_id": project_id, "body": "Write an Instagram caption for Jahe Rasa.", "message_id": "chat-request-1"}
+        with patch.object(app, "llm_json", side_effect=provider):
+            status, generated = self.request("/api/project-chat/generate", "POST", request, owner_auth)
+            duplicate_status, duplicate = self.request("/api/project-chat/generate", "POST", request, owner_auth)
+        self.assertEqual(status, 201, generated)
+        self.assertEqual(roles, ["Writer", "Reviewer"])
+        self.assertEqual(generated["task"]["versions"][-1]["content"], SAFE_DRAFT)
+        self.assertEqual(generated["task"]["status"], "approved_pending_human")
+        self.assertEqual(duplicate_status, 409)
+        self.assertEqual(duplicate["code"], "duplicate_submission")
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)
+        self.assertEqual(status, 200)
+        self.assertEqual([message["kind"] for message in collaboration["messages"]], ["human", "agent"])
+        self.assertEqual(collaboration["messages"][-1]["deliverable_task_id"], generated["task"]["id"])
+        self.assertEqual(collaboration["messages"][0]["reference_id"], generated["plan_id"])
+        self.assertEqual(collaboration["messages"][0]["conversation_id"], generated["conversation_id"])
+
+    def test_varied_simple_project_chat_requests_all_run_writer_in_one_conversation(self):
+        _, owner_auth = self.add_user("varied-chat-generation@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Varied chat generation"}, owner_auth)
+        project_id = project["id"]
+        calls = []
+        _, saved_preferences = self.request("/api/project-preferences", "POST", {
+            "project_id": project_id,
+            "preferences": {"tone": "Warm, grounded Indonesian", "style": "Conversational, never pushy"},
+        }, owner_auth)
+        self.assertEqual(saved_preferences["preferences"]["tone"], "Warm, grounded Indonesian")
+
+        prompts = [
+            "Bantu buatkan caption Instagram untuk jualan bawang hitam (black garlic), dengan teksturnya yang lembut dan kenyal, juga rasanya yang manis dan asam. 250g harga 50.000.",
+            "Write a LinkedIn post announcing our neighborhood library's new Saturday hours.",
+            "Buat deskripsi produk untuk sabun kopi 100g dengan CTA yang lembut.",
+        ]
+
+        def provider(role, _system, payload, _schema):
+            if role == "Writer":
+                calls.append((role, payload["this_task"].get("user_request"), payload["preferences"].get("tone"), payload["preferences"].get("style")))
+                return {"drafts": [{"task_id": payload["this_task"]["id"], "content": SAFE_DRAFT, "source_ids": []}]}, {"input_tokens": 4, "output_tokens": 6}
+            if role == "Reviewer":
+                calls.append((role, None))
+                return reviewer_v2_output(), {"input_tokens": 3, "output_tokens": 5}
+            raise AssertionError(f"Unexpected agent role: {role}")
+
+        conversation_id = None
+        reference_id = None
+        generated = []
+        with patch.object(app, "llm_json", side_effect=provider):
+            for index, prompt in enumerate(prompts):
+                status, response = self.request("/api/project-chat/generate", "POST", {
+                    "project_id": project_id,
+                    "body": prompt,
+                    "message_id": f"varied-chat-request-{index}",
+                    **({"conversation_id": conversation_id, "reference_id": reference_id} if conversation_id else {}),
+                }, owner_auth)
+                self.assertEqual(status, 201, response)
+                generated.append(response)
+                conversation_id = response["conversation_id"]
+                reference_id = response["plan_id"]
+
+        self.assertEqual([call[0] for call in calls], ["Writer", "Reviewer"] * len(prompts))
+        self.assertEqual([call[1] for call in calls if call[0] == "Writer"], prompts)
+        self.assertTrue(all(call[2:] == ("Warm, grounded Indonesian", "Conversational, never pushy") for call in calls if call[0] == "Writer"))
+        self.assertEqual([item["task"]["versions"][-1]["content"] for item in generated], [SAFE_DRAFT] * len(prompts))
+        self.assertEqual({item["conversation_id"] for item in generated}, {conversation_id})
+
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)
+        self.assertEqual(status, 200)
+        messages = [message for message in collaboration["messages"] if message.get("reference_id") == reference_id]
+        self.assertEqual(len(messages), len(prompts) * 2)
+        self.assertEqual([message["kind"] for message in messages], ["human", "agent"] * len(prompts))
+        self.assertTrue(all(message["conversation_id"] == conversation_id for message in messages))
+        task_ids = {item["task"]["id"] for item in generated}
+        self.assertEqual({message["deliverable_task_id"] for message in messages if message.get("kind") == "agent"}, task_ids)
+
+    def test_project_chat_unexpected_writer_exception_is_visible_and_retryable(self):
+        _, owner_auth = self.add_user("chat-writer-exception@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat writer exception"}, owner_auth)
+
+        with patch.object(app, "llm_json", side_effect=RuntimeError("unexpected transport failure")) as provider:
+            status, response = self.request("/api/project-chat/generate", "POST", {
+                "project_id": project["id"],
+                "body": "Bantu buatkan caption Instagram untuk jualan bawang hitam, 250g harga Rp50.000.",
+                "message_id": "chat-writer-exception-1",
+            }, owner_auth)
+
+        self.assertEqual(provider.call_args.args[0], "Writer")
+        self.assertEqual(status, 502, response)
+        self.assertEqual(response["code"], "writer_failed")
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project["id"], auth=owner_auth)
+        self.assertEqual(status, 200)
+        failure = next(message for message in collaboration["messages"] if message.get("retryable"))
+        self.assertIn("Writer could not complete", failure["body"])
+        self.assertIn("bawang hitam", failure["retry_body"])
+
+    def test_project_chat_unexpected_reviewer_exception_keeps_writer_reply_and_deliverable(self):
+        _, owner_auth = self.add_user("chat-reviewer-exception@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat reviewer exception"}, owner_auth)
+
+        def provider(role, _system, payload, _schema):
+            if role == "Writer":
+                return {"drafts": [{"task_id": payload["this_task"]["id"], "content": SAFE_DRAFT, "source_ids": []}]}, {"input_tokens": 4, "output_tokens": 6}
+            if role == "Reviewer":
+                raise RuntimeError("unexpected reviewer failure")
+            raise AssertionError(f"Unexpected agent role: {role}")
+
+        with patch.object(app, "llm_json", side_effect=provider):
+            status, response = self.request("/api/project-chat/generate", "POST", {
+                "project_id": project["id"], "body": "Write a short Instagram caption for ginger tea.",
+                "message_id": "chat-reviewer-exception-1",
+            }, owner_auth)
+
+        self.assertEqual(status, 201, response)
+        self.assertEqual(response["task"]["versions"][-1]["content"], SAFE_DRAFT)
+        self.assertEqual(response["review_error"]["code"], "review_failed")
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project["id"], auth=owner_auth)
+        self.assertEqual(status, 200)
+        reply = next(message for message in collaboration["messages"] if message.get("kind") == "agent")
+        self.assertIn("draft is saved", reply["body"])
+        self.assertEqual(reply["deliverable_task_id"], response["task"]["id"])
+
+    def test_project_chat_writer_failure_is_visible_and_retryable(self):
+        owner_id, owner_auth = self.add_user("chat-failure@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat failure"}, owner_auth)
+        project_id = project["id"]
+
+        def provider(role, *_args):
+            if role == "Writer":
+                raise app.APIError(502, "The configured text provider returned an error.", "provider_error")
+            raise AssertionError(f"Unexpected agent role: {role}")
+
+        with patch.object(app, "llm_json", side_effect=provider):
+            status, failure = self.request("/api/project-chat/generate", "POST", {
+                "project_id": project_id, "body": "Write one Instagram caption.", "message_id": "chat-failure-1",
+            }, owner_auth)
+        self.assertEqual(status, 502, failure)
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)
+        self.assertEqual(status, 200)
+        failed_reply = next(message for message in collaboration["messages"] if message.get("retryable"))
+        self.assertIn("provider returned an error", failed_reply["body"])
+        self.assertEqual(failed_reply["retry_body"], "Write one Instagram caption.")
+
+    def test_complex_project_chat_plan_is_saved_as_chat_exchange(self):
+        owner_id, owner_auth = self.add_user("chat-plan@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat plan"}, owner_auth)
+        project_id = project["id"]
+        plan = planner_result(planner_task("Instagram caption", title="Promo caption", platform="Instagram"), missing_information=[])
+        with patch.object(app, "llm_json", return_value=(plan, {"input_tokens": 5, "output_tokens": 8})):
+            status, proposed = self.request("/api/plan", "POST", {
+                "project_id": project_id, "brief": "Create a campaign with one Instagram caption.",
+                "project_chat_mode": True, "auto_confirm": False,
+            }, owner_auth)
+        self.assertEqual(status, 201, proposed)
+        status, collaboration = self.request("/api/project-collaboration?project_id=" + project_id, auth=owner_auth)
+        self.assertEqual(status, 200)
+        self.assertEqual([message["kind"] for message in collaboration["messages"]], ["human", "agent"])
+        self.assertEqual({message["reference_id"] for message in collaboration["messages"]}, {proposed["plan_id"]})
+        self.assertIn("Plan suggestion", collaboration["messages"][-1]["body"])
+
+    def test_project_chat_message_id_is_idempotent_and_rejects_reuse(self):
+        _, owner_auth = self.add_user("chat-message-id@example.test")
+        _, project = self.request("/api/projects", "POST", {"name": "Chat message idempotency"}, owner_auth)
+        message_id = "9f7fdb63-65a4-4f42-8b6d-c1f73d3d5710"
+        message = {"project_id": project["id"], "message_id": message_id, "body": "A human note in chat."}
+        first_status, first = self.request("/api/project-chat", "POST", message, owner_auth)
+        duplicate_status, duplicate = self.request("/api/project-chat", "POST", message, owner_auth)
+        conflict_status, conflict = self.request("/api/project-chat", "POST", {**message, "body": "Different note."}, owner_auth)
+        self.assertEqual(first_status, 201, first)
+        self.assertEqual(duplicate_status, 200, duplicate)
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(first["message"]["id"], duplicate["message"]["id"])
+        self.assertEqual(conflict_status, 409, conflict)
+        self.assertEqual(conflict["code"], "chat_message_conflict")
+
+    def test_project_listing_and_approval_require_assignment_and_permission(self):
+        owner_id, owner_auth = self.add_user("scope-owner@example.test")
+        writer_id, writer_auth = self.add_user("scope-writer@example.test")
+        approver_id, approver_auth = self.add_user("scope-approver@example.test")
+        other_owner, other_auth = self.add_user("scope-other@example.test")
+        _, agency = self.request("/api/workspaces", "POST", {"name": "Scoped Agency"}, owner_auth)
+        workspace_id = agency["workspace"]["id"]
+        _, assigned = self.request("/api/projects", "POST", {"name": "Assigned", "workspace_id": workspace_id}, owner_auth)
+        _, unassigned = self.request("/api/projects", "POST", {"name": "Unassigned", "workspace_id": workspace_id}, owner_auth)
+        _, other_agency = self.request("/api/workspaces", "POST", {"name": "Other Agency"}, other_auth)
+        _, foreign = self.request("/api/projects", "POST", {"name": "Foreign", "workspace_id": other_agency["workspace"]["id"]}, other_auth)
+        project_id = assigned["id"]
+
+        for email, auth, roles, can_approve, project_ids in [
+            ("scope-writer@example.test", writer_auth, ["Writer"], False, [project_id]),
+            ("scope-approver@example.test", approver_auth, ["Editor"], True, []),
+        ]:
+            with patch.object(app, "send_email", return_value=True) as mail:
+                status, _ = self.request("/api/workspaces/invitations", "POST", {"workspace_id": workspace_id, "email": email, "roles": roles, "can_approve": can_approve, "project_ids": project_ids}, owner_auth)
+            self.assertEqual(status, 201)
+            token = re.search(r"workspace_invite=([A-Za-z0-9_-]+)", mail.call_args.args[2]).group(1)
+            self.assertEqual(self.request("/api/workspaces/invitations/accept", "POST", {"token": token}, auth)[0], 200)
+
+        status, writer_projects = self.request("/api/projects", auth=writer_auth)
+        self.assertEqual(status, 200)
+        self.assertEqual({p["id"] for p in writer_projects["projects"]}, {project_id})
+        db = app.connect()
+        self.assertFalse(app.project_access(db, writer_id, unassigned["id"], "read"))
+        self.assertFalse(app.project_access(db, approver_id, project_id, "approve"))
+        db.close()
+
+        status, updated = self.request("/api/workspaces/members", "PUT", {"workspace_id": workspace_id, "user_id": approver_id, "roles": ["Editor"], "can_approve": True, "project_ids": [project_id]}, owner_auth)
+        self.assertEqual(status, 200, updated)
+        db = app.connect()
+        self.assertTrue(app.project_access(db, approver_id, project_id, "approve"))
+        self.assertFalse(app.project_access(db, approver_id, foreign["id"], "approve"))
+        db.close()
+
+        status, _ = self.request("/api/workspaces/members?workspace_id=" + workspace_id + "&user_id=" + writer_id, "DELETE", auth=owner_auth)
+        self.assertEqual(status, 200)
+        db = app.connect()
+        self.assertFalse(app.project_access(db, writer_id, project_id, "read"))
+        self.assertFalse(app.project_access(db, writer_id, project_id, "write"))
+        self.assertEqual(db.execute("SELECT status FROM workspace_members WHERE workspace_id=? AND user_id=?", (workspace_id, writer_id)).fetchone()[0], "revoked")
+        db.close()
 
 
 class FlexibleBriefTests(unittest.TestCase):

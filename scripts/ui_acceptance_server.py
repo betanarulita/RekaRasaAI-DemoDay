@@ -47,9 +47,10 @@ app.IMAGE_STORAGE_PATH.mkdir()
 llm_calls, provider_calls = [], []
 reviewer_failures_remaining = 0
 writer_calls = 0
+writer_tasks_seen = set()
 
-def png_fixture(color, number):
-    image = Image.new('RGB', (512, 512), color)
+def png_fixture(color, number, width=512, height=512):
+    image = Image.new('RGB', (width, height), color)
     draw = ImageDraw.Draw(image)
     draw.rectangle((140, 100, 370, 430), fill=(70, 40, 25), outline='white', width=8)
     draw.rectangle((165, 200, 345, 300), fill='white')
@@ -73,10 +74,13 @@ def fake_llm(role, instructions, payload, contract):
         return {'objective': 'Introduce Kopi Senja from the supplied brief', 'audience': payload.get('audience') or 'Coffee readers', 'product_facts': [], 'constraints': [], 'missing_information': [], 'tasks': tasks}, {}
     if role == 'Writer':
         writer_calls += 1
+        task_id = payload['this_task']['id']
+        first_draft = task_id not in writer_tasks_seen
+        writer_tasks_seen.add(task_id)
         content = (
             'A quiet afternoon and a cup of Kopi Senja can make room for a slower moment. '
             'It reduces stress and restores focus. What does your coffee break look like?'
-            if writer_calls == 1 else
+            if first_draft else
             'A quiet afternoon and a cup of Kopi Senja can make room for a slower moment. '
             'What does your coffee break look like? Share a small detail from your own pause.'
         )
@@ -87,37 +91,42 @@ def fake_llm(role, instructions, payload, contract):
         if reviewer_failures_remaining:
             reviewer_failures_remaining -= 1
             raise app.APIError(502, 'Acceptance fixture reviewer failure', 'fixture_review_failure')
-        findings = [{'criterion': rule[0], 'result': 'Pass', 'claim': '', 'rule_id': rule[0], 'evidence_source_id': None, 'explanation': 'Severity: LOW. No prohibited or unsupported wording was identified for this configured guardrail.', 'recommendation': 'No change required.'} for rule in app.RULES]
+        rule_findings = [{'criterion': rule[0], 'result': 'Pass', 'claim': '', 'rule_id': rule[0], 'evidence_source_id': None, 'explanation': 'Severity: LOW. No prohibited or unsupported wording was identified for this configured guardrail.', 'recommendation': 'No change required.'} for rule in app.RULES]
         if 'It reduces stress and restores focus.' in payload['draft']:
-            findings[1].update({'criterion': 'Unsupported product effect', 'result': 'Needs Evidence', 'claim': 'It reduces stress and restores focus.', 'explanation': 'Severity: HIGH. No product-specific source supports the stated stress or focus effects.', 'recommendation': 'Remove the stress and focus effects unless a product-specific source supports them; retain the coffee break invitation.'})
-        findings.extend({
-            'criterion': 'Content quality: ' + criterion,
-            'result': 'Pass',
-            'claim': '',
-            'rule_id': None,
-            'evidence_source_id': None,
-            'explanation': 'Severity: LOW. The copy meets this assessment against the brief and current task.',
-            'recommendation': 'No change required.',
-        } for criterion in app.CONTENT_QUALITY_CRITERIA)
-        return {'findings': findings}, {}
+            fact_rule = next(item for item in rule_findings if item['rule_id'] == 'DEMO-FACT-001')
+            fact_rule.update({'criterion': 'Unsupported product effect', 'result': 'Needs Evidence', 'claim': 'It reduces stress and restores focus.', 'explanation': 'Severity: HIGH. No product-specific source supports the stated stress or focus effects.', 'recommendation': 'Remove the stress and focus effects unless a product-specific source supports them; retain the coffee break invitation.'})
+        quality_assessments = {
+            'Content quality: ' + criterion: {
+                'result': 'Pass', 'claim': '', 'evidence_source_id': None,
+                'explanation': 'Severity: LOW. The copy meets this assessment against the brief and current task.',
+                'recommendation': 'No change required.',
+            }
+            for criterion in app.CONTENT_QUALITY_CRITERIA
+        }
+        return {'contract_version': 'review.v2', 'quality_assessments': quality_assessments, 'findings': {'rules': rule_findings, 'additional': []}}, {}
     raise AssertionError('Unexpected LLM role: ' + role)
 
 def fake_provider(prompt, size, reference=None, mask=None, strength=0.75, seed=None, **kwargs):
+    try:
+        width, height = (int(part) for part in size.split('x', 1))
+    except (AttributeError, TypeError, ValueError):
+        width, height = 512, 512
     if reference:
         original = Image.open(io.BytesIO(reference)).convert('RGB')
         image = ImageEnhance.Brightness(original).enhance(1.15)
-        ImageDraw.Draw(image).rectangle((0, 0, 48, 48), fill=(255, 220, 120))
+        ImageDraw.Draw(image).rectangle((0, 0, min(48, width - 1), min(48, height - 1)), fill=(255, 220, 120))
         output = io.BytesIO()
         image.save(output, format='PNG')
         result = output.getvalue()
     else:
-        result = png_fixture((75, 130, 190), 3)
+        result = png_fixture((75, 130, 190), 3, width, height)
     provider_calls.append({'size': size, 'reference_sha256': hashlib.sha256(reference).hexdigest() if reference else None, 'mask_sha256': hashlib.sha256(mask).hexdigest() if mask else None, 'result_sha256': hashlib.sha256(result).hexdigest(), 'result_base64': __import__('base64').b64encode(result).decode()})
     return result, 'image/png'
 
 app.llm_json = fake_llm
 app.call_comfyui_provider = fake_provider
 app.call_image_provider = fake_provider
+app.call_visual_reviewer = lambda image_bytes, payload: ({'verdict': 'Pass', 'summary': 'Isolated deterministic TEST visual review.', 'findings': [], 'next_steps': []}, {})
 app.comfyui_status = lambda: {'ready': True, 'state': 'ready', 'message': 'Isolated deterministic TEST provider', 'checkpoint': 'TEST'}
 app.image_provider_options = lambda: [{'id': 'comfyui', 'label': 'TEST deterministic', 'available': True, 'modes': ['concept', 'img2img', 'edit'], 'note': 'No external calls'}]
 
@@ -278,7 +287,7 @@ for number, color in ((1, (220, 140, 75)), (2, (60, 150, 145))):
     db.commit()
     db.close()
     composition = internal('/api/compose-visual', {'image_id': image_id})['composition']
-    composition = internal('/api/approve-visual', {'composition_id': composition['id'], 'inspected_image': True})['composition']
+    composition = internal('/api/approve-visual', {'composition_id': composition['id'], 'inspected_image': True, 'note': 'Fixture visual inspected for UI acceptance.'})['composition']
     image_ids.append(image_id)
     compositions.append(composition)
 photo_id = app.uid()

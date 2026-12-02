@@ -139,6 +139,24 @@ class ImageModeIntegrationTests(unittest.TestCase):
                             {'task_id': task_id, 'prompt': 'Soft daylight on the product', 'provider': 'comfyui', **extra},
                             self.cookie, self.csrf)
 
+    def test_selected_project_photo_working_copy_matches_requested_canvas(self):
+        task_id, _ = self.task(self.owner, self.project_id)
+        asset_id, original = self.source()
+        code, _, body = self.request('/api/use-project-image', 'POST', {
+            'task_id': task_id, 'asset_id': asset_id, 'ratio': 'portrait',
+        }, self.cookie, self.csrf)
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body['image']['size'], '1024x1280')
+        with closing(app.connect()) as db:
+            image_bytes = app.visual_image_bytes(db.execute('SELECT * FROM generated_images WHERE id=?', (body['image']['id'],)).fetchone())
+        self.assertEqual(app.image_dimensions(image_bytes, 'image/png'), (1024, 1280))
+        with closing(app.connect()) as db:
+            saved_asset = db.execute('SELECT content FROM project_assets WHERE id=?', (asset_id,)).fetchone()['content']
+            self.assertEqual(saved_asset, original)
+            event = json.loads(db.execute("SELECT details FROM audit_events WHERE event='image.original_selected' AND task_id=?", (task_id,)).fetchone()['details'])
+        self.assertEqual(event['fit_method'], 'center_crop_lanczos')
+        self.assertEqual(event['canvas_size'], '1024x1280')
+
     def test_img2img_sends_source_bytes_and_records_seed_strength_and_provenance(self):
         task_id, version_id = self.task(self.owner, self.project_id)
         asset_id, raw = self.source()

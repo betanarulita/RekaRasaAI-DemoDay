@@ -15,12 +15,15 @@ function grab(name) {
   throw new Error('unbalanced ' + name);
 }
 function grabConst(name) {
-  const m = src.match(new RegExp('^const ' + name + ' = [^\\n]*', 'm'));
+  const m = src.match(new RegExp('^const ' + name + '\\s*=\\s*[^\\n]*', 'm'));
   if (!m) throw new Error('missing const ' + name);
   return m[0];
 }
 
 const captured = [];
+// Node does not provide browser localStorage. Keep the probe self-contained
+// and give the extracted app state the small API it needs during evaluation.
+global.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
 function fakeEl() {
   return {
     innerHTML: '', onclick: null, onchange: null, dataset: {}, childElementCount: 0,
@@ -41,12 +44,12 @@ global.document = {
 
 // new Function, not eval: sloppy eval would hoist these declarations into this
 // module's scope and collide with the destructuring below.
-const api = new Function([
+const api = new Function('t', [
   grab('localDateKey'), grabConst('esc'), grabConst('labelStatus'), grabConst('date'),
   grabConst('state'), grab('taskRow'), grab('eventState'), grab('calendarView'),
   grab('isImageTask'), grab('taskStatus'), grab('bindTaskRows'), grab('sentences'), grab('sentenceDiff'), grab('listView'), grab('empty'),
   'return { state, calendarView, sentenceDiff, listView };',
-].join('\n'))();
+].join('\n'))(value => value);
 
 const { state, calendarView, sentenceDiff } = api;
 
@@ -118,7 +121,7 @@ if(!captured.at(-1).innerHTML.includes('No content tasks yet')){console.log('FAI
 const memory = new Map();
 const draftState = {user:{id:'owner-a'}};
 const draftProbe = new Function('state','sessionStorage',[
-  grab('briefStorageKey'),grab('storeBriefDraft'),grab('restoreBriefDraft'),grab('ageRangeProblem'),
+  grab('briefStorageKey'),grabConst('BRIEF_DRAFT_TTL'),grab('storeBriefDraft'),grab('restoreBriefDraft'),grab('ageRangeProblem'),
   'return {storeBriefDraft,restoreBriefDraft,ageRangeProblem};'
 ].join('\n'))(draftState,{getItem:key=>memory.get(key),setItem:(key,value)=>memory.set(key,value),removeItem:key=>memory.delete(key)});
 draftProbe.storeBriefDraft({brief:'Keep this brief',project_id:'p1'});

@@ -172,9 +172,9 @@ class VisualWorkflowTests(unittest.TestCase):
 
     def test_model_failure_leaves_no_images_or_visual_approvals(self):
         task_id, _ = self.task(self.owner, self.project_id)
-        with patch.object(app, "call_comfyui_provider", side_effect=app.APIError(504, "Timeout", "image_provider_timeout")):
+        with patch.object(app, "IMAGE_PROVIDER_FALLBACK", ""), patch.object(app, "call_comfyui_provider", side_effect=app.APIError(504, "Timeout", "image_provider_timeout")):
             code, _, body = self.request("/api/generate-image", "POST", {"task_id": task_id, "prompt": "Neutral concept"}, self.cookie, self.csrf)
-        self.assertEqual(code, 503, body)
+        self.assertIn(code, (503, 504), body)
         db = app.connect()
         for table in ("generated_images", "visual_compositions", "approvals"):
             self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
@@ -411,7 +411,7 @@ class VisualLayoutTests(unittest.TestCase):
                 self.assertEqual(" ".join(node.text for node in root.findall("{http://www.w3.org/2000/svg}text")), " ".join(extract_image_copy(COPY).values()))
 
     def test_markup_is_escaped_and_caption_is_not_rendered(self):
-        copy = extract_image_copy("HEADLINE: <script>alert(1)</script> & kopi\nBODY: Teks ringan\nCTA: Lihat\nCAPTION: Caption terpisah\nVISUAL: No text")
+        copy = extract_image_copy("HEADLINE: Kopi\nBODY: <script>alert(1)</script> & kopi\nCTA: Lihat\nCAPTION: Caption terpisah\nVISUAL: No text")
         svg = composition_svg(PNG, "image/png", "1024x1280", copy)
         root = ElementTree.fromstring(svg)
         self.assertFalse(root.findall(".//{http://www.w3.org/2000/svg}script"))

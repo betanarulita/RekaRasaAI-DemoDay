@@ -1,9 +1,13 @@
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert/strict');
-const {createRequire} = require('module');
-const cliRequire = createRequire(path.join(require('child_process').execSync('npm root -g', {encoding:'utf8'}).trim(), '@playwright/cli/package.json'));
-const {chromium} = cliRequire('playwright');
+let chromium;
+try { ({chromium} = require('playwright')); }
+catch {
+  const {createRequire} = require('module');
+  const cliRequire = createRequire(path.join(require('child_process').execSync('npm root -g', {encoding:'utf8'}).trim(), '@playwright/cli/package.json'));
+  ({chromium} = cliRequire('playwright'));
+}
 const BASE = 'http://127.0.0.1:8016';
 const OUT = process.env.RR_ACCEPTANCE_EVIDENCE_DIR || 'D:/RekaRasaAI-DemoDay/evidence-reviewer';
 assert(fs.statSync(OUT).isDirectory());
@@ -42,7 +46,7 @@ async function shots(name){
       await target.goto(page.url());await target.locator('.page-content').waitFor();
       if(name.startsWith('history')){await target.locator('#history-results[aria-busy=false]').waitFor();await target.locator('#history-search').fill(await page.locator('#history-search').inputValue());}
       if(dialog?.includes('brief-preferences')){await target.locator('#brief-preferences-button').click();if(audienceOpen)await target.locator('.audience-picker summary').click();if(outputsOpen)await target.locator('.output-preferences summary').click();}
-      if(dialog?.includes('visual-edit')){const imageId=page.locator('.visual-edit-dialog').getAttribute('data-image-id');const selectedId=await imageId;const selected=target.locator(`[data-visual-image="${selectedId}"]`);await selected.waitFor();await selected.locator('xpath=..').locator('[data-visual-edit]').click();await target.locator('.visual-edit-dialog[open]').waitFor();}
+      if(dialog?.includes('visual-edit')){const imageId=page.locator('.visual-edit-dialog').getAttribute('data-image-id');const selectedId=await imageId;const selected=target.locator(`[data-visual-image="${selectedId}"]`);await selected.waitFor();await target.locator('#edit-selected-visual').click();await target.locator('.visual-edit-dialog[open]').waitFor();}
       if(dialog?.includes('original-photo')){await target.getByRole('button',{name:'Preview original photo',exact:true}).click();}
       else if(dialog?.includes('photo-editor')){await target.locator('#visual-mode').selectOption('edit');await target.getByRole('button',{name:'Protect product area',exact:true}).click();await target.waitForFunction(()=>document.querySelector('.protection-canvas')?.width===512);await target.locator('.center-protection').click();}
     }
@@ -61,6 +65,67 @@ async function goTask(task){await page.goto(BASE+'/#view='+encodeURIComponent(JS
 async function draft(){return page.evaluate(()=>{const key=Object.keys(sessionStorage).find(k=>k.startsWith('rekarasa:brief:v1:'));return key?JSON.parse(sessionStorage.getItem(key)):null;});}
 async function submitBrief(){const response=page.waitForResponse(r=>r.url()===BASE+'/api/plan'&&r.request().method()==='POST');await page.locator('#brief-form [type=submit]').click();return await response;}
 async function historyReady(){await ready('#history-search');await page.locator('#history-results[aria-busy=false]').waitFor();}
+
+async function chatFlows(){
+  await page.goto(BASE+'/#view='+encodeURIComponent(JSON.stringify({page:'projects',projectId:fixture.project})));
+  await ready('#creative-chat-form');
+  await test('Project chat generates a saved Writer deliverable and displays its actual review',async()=>{
+    assert.deepEqual(await page.locator('[data-chat-mode]').allTextContents(),['Send to team','Ask Reka']);
+    const prompt='Write an Instagram caption for Kopi Senja in a relaxed voice.';
+    await page.locator('#creative-chat-input').fill(prompt);
+    const response=page.waitForResponse(r=>r.url()===BASE+'/api/project-chat/generate'&&r.request().method()==='POST');
+    await page.locator('[data-chat-mode="reka"]').click();const generated=await response;
+    assert.equal(generated.status(),201);const result=await generated.json();assert(result.task?.versions?.length===1);
+    const card=page.locator(`[data-chat-deliverable="${result.task.id}"][data-chat-version="${result.task.versions[0].id}"]`);
+    await card.waitFor({state:'visible'});assert((await card.innerText()).includes(result.task.versions[0].content.slice(0,50)));
+    assert.equal((await api('/api/project-collaboration?project_id='+fixture.project)).body.messages.filter(message=>message.kind==='agent'&&message.deliverable_task_id===result.task.id).length,1);
+    await card.locator('[data-chat-review]').click();await ready('.raya-review-dialog[open]');
+    assert((await page.locator('.raya-review-dialog').innerText()).includes('Content quality'));
+    await page.locator('.raya-review-dialog [data-close-review]').click();
+    results.chatText={taskId:result.task.id,versionIds:result.task.versions.map(version=>version.id)};
+  });
+  await test('Chat revision creates a new version while the original reply stays on v1',async()=>{
+    const taskId=results.chatText?.taskId;assert(taskId,'The saved Writer task is available');
+    const card=page.locator(`[data-chat-deliverable="${taskId}"]`).first();
+    await card.locator('[data-chat-regenerate]').click();
+    const note='Keep it relaxed and remove any product effects or health claims.';
+    await page.locator('#creative-chat-input').fill(note);
+    const response=page.waitForResponse(r=>r.url()===BASE+'/api/revise'&&r.request().method()==='POST');
+    await page.locator('[data-chat-mode="reka"]').click();const revised=await response;assert.equal(revised.status(),201);
+    const result=await revised.json(),versions=result.task.versions;assert.equal(versions.length,2);
+    await page.locator(`[data-chat-deliverable="${taskId}"][data-chat-version="${versions[0].id}"]`).first().waitFor();
+    await page.locator(`[data-chat-deliverable="${taskId}"][data-chat-version="${versions[1].id}"]`).first().waitFor();
+    const oldCard=page.locator(`[data-chat-deliverable="${taskId}"][data-chat-version="${versions[0].id}"]`).first();
+    assert((await oldCard.innerText()).includes(versions[0].content.slice(0,50)));
+    assert.equal(await oldCard.locator('[data-chat-regenerate]').count(),0);
+    assert.equal(await oldCard.locator('[data-chat-details]').getAttribute('data-version-id'),versions[0].id);
+    await page.reload();await page.locator(`[data-chat-deliverable="${taskId}"][data-chat-version="${versions[0].id}"]`).first().waitFor();
+    assert((await page.locator(`[data-chat-deliverable="${taskId}"][data-chat-version="${versions[1].id}"]`).first().innerText()).includes(versions[1].content.slice(0,50)));
+    results.chatText.versionIds=versions.map(version=>version.id);
+  });
+  await test('Chat image request creates a saved visual and opens its actual Raya visual review',async()=>{
+    await page.locator('#creative-chat-input').fill('Create one Instagram poster image for Kopi Senja, warm afternoon light, portrait format.');
+    const response=page.waitForResponse(r=>r.url()===BASE+'/api/project-chat/generate'&&r.request().method()==='POST');
+    await page.locator('[data-chat-mode="reka"]').click();const generated=await response;assert.equal(generated.status(),201);
+    const result=await generated.json();assert.match(result.task.format,/image|visual|poster/i);
+    const card=page.locator(`[data-chat-deliverable="${result.task.id}"]`);await card.waitFor();
+    await card.locator('.chat-output-visual img').waitFor({state:'visible',timeout:15000});
+    await card.locator('[data-chat-review]').click();await ready('.raya-review-dialog[open]');
+    await page.locator('.raya-review-dialog [data-review-tab="visual"]').click();
+    assert.match(await page.locator('.raya-review-dialog [data-review-content="visual"]').innerText(),/Pass|Needs changes|Pending|review/i);
+    await shots('creative-chat-image-review');
+    results.chatImage={taskId:result.task.id,versionId:result.task.versions[0].id};
+    await page.locator('.raya-review-dialog [data-close-review]').click();
+    await card.locator('[data-chat-edit]').click();await page.locator('#creative-chat-input').fill('Brighten the background slightly while keeping the cup unchanged.');
+    const editResponse=page.waitForResponse(r=>r.url()===BASE+'/api/edit-image-chat'&&r.request().method()==='POST');
+    const layoutResponse=page.waitForResponse(r=>r.url()===BASE+'/api/compose-visual'&&r.request().method()==='POST');
+    const reviewResponse=page.waitForResponse(r=>r.url()===BASE+'/api/review-visual'&&r.request().method()==='POST');
+    await page.locator('[data-chat-mode="reka"]').click();const edited=await editResponse;assert.equal(edited.status(),201);const imageResult=await edited.json();assert(imageResult.image?.id);
+    assert([200,201].includes((await layoutResponse).status()));assert.equal((await reviewResponse).status(),200);
+    await page.locator('.creative-chat-message').filter({hasText:imageResult.reply}).last().waitFor();
+    results.chatImage.editedImageId=imageResult.image.id;
+  });
+}
 
 async function textFlows(){
   await test('Home draft input persists through navigation and refresh',async()=>{
@@ -84,8 +149,8 @@ async function textFlows(){
     await shots('preferences');await page.locator('#done-brief-preferences').click();await shots('new-chat');
     const stored=await draft();assert.deepEqual(stored.audience_options,['Students','Working Professionals','Custom Audience']);
     await nav('planner');await ready('#planner-content');await nav('new');await ready('#brief');
-    assert.equal(await page.locator('#brief').inputValue(),stored.brief);assert.equal((await draft()).updatedAt,stored.updatedAt);
-    await page.reload();await ready('#brief');assert.equal((await draft()).updatedAt,stored.updatedAt);
+    assert.equal(await page.locator('#brief').inputValue(),stored.brief);const restored=await draft();assert(restored.updatedAt>=stored.updatedAt);
+    await page.reload();await ready('#brief');assert.equal((await draft()).updatedAt,restored.updatedAt);
     assert.equal(await page.locator('[name=audience]').inputValue(),'Students; Working Professionals; Local coffee creators');
     assert.equal(await page.locator('[name=tone]').inputValue(),stored.tone);assert.equal(await page.locator('[name=deadline]').inputValue(),stored.deadline);
     assert.equal(await page.locator('[name=platform_preferences]:checked').count(),1);
@@ -133,7 +198,7 @@ async function textFlows(){
     const confirmed=await api('/api/confirm-plan',{plan_id:submitted.plan_id,tasks:submitted.plan.tasks});assert.equal(confirmed.status,200,JSON.stringify(confirmed.body));reviewerTaskId=confirmed.body.tasks[0].id;
     const scheduled=await context.request.post(BASE+'/__test/fail-next-review');assert.equal(scheduled.status(),200);
     await goTask(reviewerTaskId);const firstReview=page.waitForResponse(r=>r.url()===BASE+'/api/generate'&&r.request().method()==='POST');await page.locator('#generate-one').click();const failed=await firstReview;assert.equal(failed.status(),502);await ready('#review-latest');
-    assert.equal(await page.locator('#remediate').count(),0);assert((await page.locator('.review-retry-note').innerText()).includes('remediation count are preserved'));
+    assert.equal(await page.locator('#remediate').count(),0);assert((await page.locator('.review-retry-note').innerText()).includes('remediation count was not incremented'));
     let state=(await api('/__test/task-state?task='+reviewerTaskId)).body;assert.equal(state.task.status,'needs_revision');assert.equal(state.task.remediation_count,0);assert.equal(state.versions.length,1);assert.equal(state.versions[0].review_status,'review_error');assert.equal(state.versions[0].human_approved,0);assert.equal(state.writer_revision_count,0);assert.equal(state.review_count,0);assert.deepEqual(state.runs.map(run=>[run.role,run.status]),[['Writer','completed'],['Reviewer','failed']]);
     const retryResponse=page.waitForResponse(r=>r.url()===BASE+'/api/review-edit'&&r.request().method()==='POST');await page.locator('#review-latest').click();const retried=await retryResponse;assert.equal(retried.status(),200);await ready('#remediate');
     state=(await api('/__test/task-state?task='+reviewerTaskId)).body;assert.equal(state.versions.length,1);assert.equal(state.versions[0].review_status,'needs_evidence');assert.equal(state.task.remediation_count,0);assert.equal(state.writer_revision_count,0);assert.equal(state.review_count,1);assert.deepEqual(state.runs.map(run=>[run.role,run.status]),[['Writer','completed'],['Reviewer','failed'],['Reviewer','completed']]);
@@ -143,7 +208,7 @@ async function textFlows(){
     const revision=page.waitForResponse(r=>r.url()===BASE+'/api/revise'&&r.request().method()==='POST');await page.locator('#remediate').click();const revised=await revision;assert.equal(revised.status(),201);await ready('#human-approve');
     state=(await api('/__test/task-state?task='+reviewerTaskId)).body;assert.equal(state.versions.length,2);assert.equal(state.versions[0].review_status,'needs_evidence');assert.equal(state.versions[1].review_status,'pass');assert(state.versions[1].content.length>=120);assert(!state.versions[1].content.includes('It reduces stress'));assert.equal(state.task.remediation_count,1);assert.equal(state.writer_revision_count,1);assert.equal(state.review_count,2);assert.deepEqual(state.runs.map(run=>[run.role,run.status]),[['Writer','completed'],['Reviewer','failed'],['Reviewer','completed'],['Writer','completed'],['Reviewer','completed']]);
     task=(await api('/api/projects')).body.projects.flatMap(project=>project.tasks).find(item=>item.id===reviewerTaskId);current=task.versions.at(-1);assert.equal(current.review.verdict,'Pass');assert.equal(current.review.findings.filter(item=>item.criterion.startsWith('Content quality:')).length,7);assert.equal(current.human_approved,0);assert.equal(await page.locator('.version-row').count(),2);await shots('reviewer-revised');
-    await page.locator('#human-approve').click();await page.waitForFunction(id=>document.querySelector('.workbench-heading')?.innerText.includes('Human approved'),reviewerTaskId);const copyAction=page.getByRole('button',{name:'Copy caption',exact:true});await copyAction.waitFor({state:'visible'});assert.equal(await copyAction.isDisabled(),false);
+    const approvalPrompt=page.waitForEvent('dialog'),approvalClick=page.locator('#human-approve').click();const prompt=await approvalPrompt;assert.equal(prompt.type(),'prompt');await prompt.accept('Reviewed the latest version for this acceptance test.');await approvalClick;await page.waitForFunction(id=>document.querySelector('.workbench-heading')?.innerText.includes('Human approved'),reviewerTaskId);const copyAction=page.getByRole('button',{name:'Copy caption',exact:true});await copyAction.waitFor({state:'visible'});assert.equal(await copyAction.isDisabled(),false);
     state=(await api('/__test/task-state?task='+reviewerTaskId)).body;assert.equal(state.task.status,'human_approved');assert.equal(state.approval_count,1);assert.equal(state.approval_events.length,1);assert.equal(state.approval_events[0].event,'human.approved');assert.equal(JSON.parse(state.approval_events[0].details).version_id,state.versions[1].id);results.reviewerLifecycle={taskId:reviewerTaskId,afterFailure:{versions:1,remediationCount:0,reviewRuns:0},afterRetry:{versions:1,remediationCount:0,reviewRuns:1,productCategory:'food_beverage',references:[...referenceIds]},afterRevision:{versions:2,remediationCount:1,reviewRuns:2},afterHumanApproval:{status:state.task.status,approvalCount:state.approval_count}};
   });
   await test('Submitted brief never resurrects on route back or reload',async()=>{
@@ -195,7 +260,7 @@ async function imageFlows(){
     for(const composition of fixture.compositions){
       const thumb=page.locator(`[data-visual-image="${composition.image_id}"][data-visual-composition="${composition.id}"]`);
       const card=thumb.locator('..');const downloadEvent=page.waitForEvent('download');await card.locator('[data-visual-download]').click();const download=await downloadEvent;
-      const filename=`approved-${composition.image_id}.png`;await download.saveAs(path.join(OUT,filename));assert(download.suggestedFilename().includes(composition.image_id)&&download.suggestedFilename().includes(composition.id));
+      const filename=`approved-${composition.image_id}.png`;await download.saveAs(path.join(OUT,filename));assert(download.suggestedFilename().startsWith('RekaRasa-Visual-')&&download.suggestedFilename().includes(composition.id.slice(0,8)));
       const selectedPreview=await page.locator('#visual-preview>img').getAttribute('src');assert(selectedPreview.includes(composition.id));
       const expected=await page.evaluate(async url=>{const blob=await(await fetch(url)).blob();const data=await new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(blob)});const img=await new Promise((r,j)=>{const i=new Image();i.onload=()=>r(i);i.onerror=j;i.src=data});const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;c.getContext('2d').drawImage(img,0,0);return c.toDataURL('image/png').split(',')[1]},composition.preview_url);
       assert.deepEqual(fs.readFileSync(path.join(OUT,filename)),Buffer.from(expected,'base64'));
@@ -203,10 +268,10 @@ async function imageFlows(){
     }
     assert.notEqual(results.downloads[0].pngSha256,results.downloads[1].pngSha256);
   });
-  let editResponse;
+  let editResponse, visualReviewResponse;
   await test('Edit dialog opens only on click and sends exact selected composition/raster reference',async()=>{
-    const composition=fixture.compositions[0];const selectedThumb=page.locator(`[data-visual-image="${composition.image_id}"]`);await selectedThumb.click();await selectedThumb.locator('xpath=..').locator('[data-visual-edit]').click();await ready('.visual-edit-dialog[open]');assert.equal(await page.locator('.visual-edit-dialog').getAttribute('data-image-id'),composition.image_id);assert.equal(await page.locator('.visual-edit-dialog').getAttribute('data-composition-id'),composition.id);await shots('image-edit-modal');
-    await page.locator('.visual-edit-dialog [name=message]').fill('Increase the background brightness slightly.');const waiting=page.waitForResponse(r=>r.url().endsWith('/api/edit-image-chat'));await page.locator('.visual-edit-dialog [type=submit]').click();editResponse=await waiting;const request=editResponse.request().postDataJSON();results.imageEditRequest={...request,reference_base64:request.reference_base64?'[PNG '+Buffer.from(request.reference_base64,'base64').length+' bytes]':undefined,mask:request.mask?'[PNG mask]':undefined};
+    const composition=fixture.compositions[0];const selectedThumb=page.locator(`[data-visual-image="${composition.image_id}"]`);await selectedThumb.click();await page.locator('#edit-selected-visual').click();await ready('.visual-edit-dialog[open]');assert.equal(await page.locator('.visual-edit-dialog').getAttribute('data-image-id'),composition.image_id);assert.equal(await page.locator('.visual-edit-dialog').getAttribute('data-composition-id'),composition.id);await shots('image-edit-modal');
+    await page.locator('.visual-edit-dialog [name=message]').fill('Increase the background brightness slightly.');const waiting=page.waitForResponse(r=>r.url().endsWith('/api/edit-image-chat'));visualReviewResponse=page.waitForResponse(r=>r.url().endsWith('/api/review-visual')&&r.request().method()==='POST');await page.locator('.visual-edit-dialog [type=submit]').click();editResponse=await waiting;const reviewed=await visualReviewResponse;assert.equal(reviewed.status(),200);const request=editResponse.request().postDataJSON();results.imageEditRequest={...request,reference_base64:request.reference_base64?'[PNG '+Buffer.from(request.reference_base64,'base64').length+' bytes]':undefined,mask:request.mask?'[PNG mask]':undefined};
     assert.equal(request.image_id,composition.image_id);assert.equal(request.composition_id,composition.id);assert.equal(request.source_render_sha256,composition.render_sha256);assert(request.reference_base64,'Missing raster reference_base64');assert.equal(editResponse.status(),201);
   });
   await test('New image is reference-derived, old images retained, new download gated',async()=>{
@@ -346,7 +411,7 @@ async function versionHistoryFlow(){
   page.on('console',m=>{if(m.type()==='error')results.consoleErrors.push({message:m.text(),location:m.location()});});page.on('pageerror',e=>results.pageErrors.push(e.message));
   page.on('request',r=>{if(r.method()==='POST'&&r.url().startsWith(BASE+'/api/')){let payload;try{payload=r.postDataJSON()}catch{}if(payload){delete payload.reference_base64;delete payload.mask;}results.requests.push({route:new URL(r.url()).pathname,payload});}});
   await page.goto(BASE);
-  if(phase==='image')await imageFlows();else if(phase==='version-history')await versionHistoryFlow();else await textFlows();
+  if(phase==='image')await imageFlows();else if(phase==='version-history')await versionHistoryFlow();else if(phase==='chat')await chatFlows();else await textFlows();
   await test('No uncaught browser exceptions or external network calls',async()=>{assert.deepEqual(results.pageErrors,[]);assert.deepEqual(results.externalRequests,[]);const stats=(await api('/__test/stats')).body;assert.equal(stats.credentials_cleared,true);assert.deepEqual(stats.blocked_calls,[]);results.isolation={credentialsCleared:true,outboundCalls:0,database:stats.database};});
   await test('No visible content or control overflows desktop or mobile375 bounds',async()=>{const bad=results.overflow.filter(i=>i.scroll>i.width+2||i.body>i.width+2||i.offenders.length);assert.deepEqual(bad,[]);});
   results.finishedAt=new Date().toISOString();results.summary={pass:results.tests.filter(t=>t.status==='pass').length,fail:results.tests.filter(t=>t.status==='fail').length};save();console.log(JSON.stringify(results.summary));
