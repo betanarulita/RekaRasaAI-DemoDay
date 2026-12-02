@@ -926,3 +926,4 @@ body{background:linear-gradient(180deg,#fbfbff 0%,var(--brand-paper) 100%);color
  :root:not([data-theme="light"]) #root:has(.auth-studio-page){background:radial-gradient(ellipse at 12% 12%,#31264d,transparent 55%),linear-gradient(130deg,#171526,#20192a)}
 }
 .ready-copy-text .claim-highlight{background:var(--claim-highlight-bg);color:inherit;box-shadow:inset 0 -2px 0 var(--claim-highlight-edge);border-radius:2px;padding:0 .04em}
+.raya-finding-card>header>div{display:grid;gap:5px;min-width:0}.review-rule-chip,.review-source-chip{display:inline-flex;align-items:center;width:fit-content;max-width:100%;border:1px solid var(--line);border-radius:6px;padding:4px 7px;color:var(--muted);font:500 .68rem/1.4 'DM Sans',Arial,sans-serif;overflow-wrap:anywhere}.raya-finding-source{margin:0 0 12px}.review-source-chip.is-unlinked{color:var(--muted)}
